@@ -102,3 +102,109 @@ jobs:
 
           echo "Successfully pushed image to ECR"
 
+      # 10. Deploy application to EC2 through SSM
+      - name: Deploy to EC2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          AWS_ACCOUNT_ID: '555796701851'
+          AWS_REGION: ap-southeast-2
+          ECR_REPOSITORY: students-api
+          EC2_INSTANCE_ID: i-0f92b26581cbfa313
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          ECR_REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
+
+          echo "Preparing deployment of ${IMAGE_URI}"
+
+          DEPLOY_SCRIPT=$(cat <<EOF
+          set -euo pipefail
+
+          # Preserve existing application environment variables
+          if [ ! -f /etc/students-api.env ]; then
+            docker inspect students-api-container \
+              --format '{{range .Config.Env}}{{println .}}{{end}}' \
+              > /etc/students-api.env
+            chmod 600 /etc/students-api.env
+          fi
+
+          # Authenticate with ECR using the EC2 instance role
+          aws ecr get-login-password --region ${AWS_REGION} \
+            | docker login --username AWS --password-stdin ${ECR_REGISTRY}
+
+          # Download the new image
+          docker pull ${IMAGE_URI}
+
+          # Replace the existing container
+          docker rm -f students-api-container || true
+
+          docker run -d \
+            --name students-api-container \
+            --restart unless-stopped \
+            -p 8080:8080 \
+            --env-file /etc/students-api.env \
+            ${IMAGE_URI}
+
+          # Check application health
+          sleep 15
+          curl -fsS http://localhost:8080/api/students > /dev/null
+
+          echo "Deployment successful"
+          EOF
+          )
+
+          PARAMETERS=$(jq -n --arg command "$DEPLOY_SCRIPT" \
+            '{commands: [$command]}')
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "${EC2_INSTANCE_ID}" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Deploy students-api ${IMAGE_TAG}" \
+            --parameters "$PARAMETERS" \
+            --region "${AWS_REGION}" \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "SSM Command ID: ${COMMAND_ID}"
+
+          # Wait for deployment to finish
+          for attempt in $(seq 1 36); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "${COMMAND_ID}" \
+              --instance-id "${EC2_INSTANCE_ID}" \
+              --region "${AWS_REGION}" \
+              --query "Status" \
+              --output text 2>/dev/null || echo "Pending")
+
+            echo "Deployment status: ${STATUS}"
+
+            case "${STATUS}" in
+              Success)
+                aws ssm get-command-invocation \
+                  --command-id "${COMMAND_ID}" \
+                  --instance-id "${EC2_INSTANCE_ID}" \
+                  --region "${AWS_REGION}" \
+                  --query "StandardOutputContent" \
+                  --output text
+                echo "EC2 deployment completed successfully"
+                exit 0
+                ;;
+              Failed|Cancelled|TimedOut|Undeliverable|Terminated)
+                aws ssm get-command-invocation \
+                  --command-id "${COMMAND_ID}" \
+                  --instance-id "${EC2_INSTANCE_ID}" \
+                  --region "${AWS_REGION}" \
+                  --query "StandardErrorContent" \
+                  --output text
+                exit 1
+                ;;
+            esac
+
+            sleep 10
+          done
+
+          echo "Deployment timed out. Check AWS Systems Manager command history."
+          exit 1
+
