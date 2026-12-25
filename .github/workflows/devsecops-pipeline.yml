@@ -61,10 +61,10 @@ jobs:
 
       # 6. Scan Docker image with Trivy
       - name: Trivy Vulnerability Scan
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: students-api:${{ github.sha }}
-          scan-type: image
-          format: table
-          severity: HIGH,CRITICAL
-          exit-code: '0'
+          uses: aquasecurity/trivy-action@master
+          with:
+            image-ref: students-api:${{ github.sha }}
+            scan-type: image
+            format: table
+            severity: HIGH,CRITICAL
+            exit-code: '0'
